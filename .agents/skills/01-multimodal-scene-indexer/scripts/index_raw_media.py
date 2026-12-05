@@ -32,6 +32,7 @@ if str(_SCOPES_DIR) not in sys.path:
     sys.path.insert(0, str(_SCOPES_DIR))
 
 from virtual_scopes import (  # noqa: E402
+    analyze_frame_scopes,
     analyze_shot_semantics,
     analyze_video_file_scopes,
     fast_sample_keyframes,
@@ -40,6 +41,8 @@ from virtual_scopes import (  # noqa: E402
 )
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+MEDIA_EXTS = VIDEO_EXTS + IMAGE_EXTS
 AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".aac", ".flac")
 FILLER_WORDS = {"um", "uh", "erm", "er", "ah", "hmm", "uhh", "umm"}
 
@@ -448,7 +451,7 @@ def index_raw_media(
         role_dir = raw_p / role
         if not role_dir.exists():
             continue
-        files = sorted(f for f in role_dir.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXTS)
+        files = sorted(f for f in role_dir.iterdir() if f.is_file() and f.suffix.lower() in MEDIA_EXTS)
         for f in files:
             clip_idx += 1
             cache_key = f"{role}/{f.name}"
@@ -462,21 +465,30 @@ def index_raw_media(
                 transcript_manifest.append(cached_tr)
                 continue
 
-            media_info = _probe_media_info(str(f))
-            speech_segments = _detect_silences(str(f), media_info["duration"]) if media_info["has_audio"] else []
-            silence_cuts = [s for s in speech_segments if s["type"] == "silence_cut_candidate"]
-
-            # Run word-level ASR primarily on a_roll (or b_roll when speech is enabled)
-            asr_data = (
-                _transcribe_words_and_takes(
-                    str(f),
-                    speech_segments,
-                    enable_asr=transcribe_speech and (role == "a_roll" or media_info["has_audio"]),
-                    whisper_model_size=whisper_model,
-                )
-                if media_info["has_audio"]
-                else {
-                    "asr_engine": "no_audio_stream",
+            is_image = f.suffix.lower() in IMAGE_EXTS
+            if is_image:
+                img = cv2.imread(str(f))
+                if img is None:
+                    continue
+                h, w = img.shape[:2]
+                dur = 5.0
+                fps = 30.0
+                aspect_ratio = round(w / max(1, h), 3) if h else 0.0
+                media_info = {
+                    "duration": dur,
+                    "width": w,
+                    "height": h,
+                    "fps": fps,
+                    "is_vfr": False,
+                    "aspect_ratio": aspect_ratio,
+                    "has_audio": False,
+                    "is_image": True,
+                }
+                speech_segments = []
+                silence_cuts = []
+                asr_data = {
+                    "asr_engine": "none_image",
+                    "language": None,
                     "full_text": "",
                     "word_count": 0,
                     "words": [],
@@ -484,17 +496,51 @@ def index_raw_media(
                     "emphasis_words": [],
                     "retake_cuts": [],
                 }
-            )
+                sample_times = [0.0]
+                sample_frames = [img]
+                scopes = analyze_frame_scopes(img, auto_crop_active=True)
+                env_tags = _classify_environment(scopes) if scopes else {}
+                shot_semantics = analyze_shot_semantics(sample_frames, auto_crop_active=True)
+                person_info = (
+                    _scan_person_presence(str(f), media_info["duration"], sample_times=sample_times, sample_frames=sample_frames, n_samples=1)
+                    if scan_person
+                    else {"has_person": False}
+                )
+            else:
+                media_info = _probe_media_info(str(f))
+                media_info["is_image"] = False
+                speech_segments = _detect_silences(str(f), media_info["duration"]) if media_info["has_audio"] else []
+                silence_cuts = [s for s in speech_segments if s["type"] == "silence_cut_candidate"]
 
-            sample_times, sample_frames, _ = fast_sample_keyframes(str(f), target_width=480, max_frames=8)
-            scopes = analyze_video_file_scopes(str(f), frames=sample_frames)
-            env_tags = _classify_environment(scopes) if scopes else {}
-            shot_semantics = analyze_shot_semantics(sample_frames, auto_crop_active=True)
-            person_info = (
-                _scan_person_presence(str(f), media_info["duration"], sample_times=sample_times, sample_frames=sample_frames)
-                if scan_person
-                else {"has_person": False}
-            )
+                # Run word-level ASR primarily on a_roll (or b_roll when speech is enabled)
+                asr_data = (
+                    _transcribe_words_and_takes(
+                        str(f),
+                        speech_segments,
+                        enable_asr=transcribe_speech and (role == "a_roll" or media_info["has_audio"]),
+                        whisper_model_size=whisper_model,
+                    )
+                    if media_info["has_audio"]
+                    else {
+                        "asr_engine": "no_audio_stream",
+                        "full_text": "",
+                        "word_count": 0,
+                        "words": [],
+                        "phrases": [],
+                        "emphasis_words": [],
+                        "retake_cuts": [],
+                    }
+                )
+
+                sample_times, sample_frames, _ = fast_sample_keyframes(str(f), target_width=480, max_frames=8)
+                scopes = analyze_video_file_scopes(str(f), frames=sample_frames)
+                env_tags = _classify_environment(scopes) if scopes else {}
+                shot_semantics = analyze_shot_semantics(sample_frames, auto_crop_active=True)
+                person_info = (
+                    _scan_person_presence(str(f), media_info["duration"], sample_times=sample_times, sample_frames=sample_frames)
+                    if scan_person
+                    else {"has_person": False}
+                )
 
             scene_manifest.append(
                 {
@@ -502,6 +548,7 @@ def index_raw_media(
                     "role": role,
                     "file_name": f.name,
                     "path": f.as_posix(),
+                    "is_image": media_info.get("is_image", False),
                     "duration_sec": media_info["duration"],
                     "resolution": f"{media_info['width']}x{media_info['height']}",
                     "width": media_info["width"],
@@ -574,7 +621,8 @@ def index_raw_media(
                     }
                 )
 
-    fps_values = [c["fps"] for c in scene_manifest if c["fps"] > 0]
+    video_fps_values = [c["fps"] for c in scene_manifest if c["fps"] > 0 and not c.get("is_image")]
+    fps_values = video_fps_values if video_fps_values else [c["fps"] for c in scene_manifest if c["fps"] > 0]
     project_max_fps = max(fps_values) if fps_values else 30.0
 
     manifest_out = {
@@ -583,6 +631,8 @@ def index_raw_media(
         "total_clips": len(scene_manifest),
         "a_roll_count": sum(1 for c in scene_manifest if c["role"] == "a_roll"),
         "b_roll_count": sum(1 for c in scene_manifest if c["role"] == "b_roll"),
+        "video_count": sum(1 for c in scene_manifest if not c.get("is_image")),
+        "image_count": sum(1 for c in scene_manifest if c.get("is_image")),
         "recommended_sequence_fps": project_max_fps,
         "clips": scene_manifest,
         "audio_files": audio_files,
@@ -629,3 +679,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    import os
+    os._exit(0)

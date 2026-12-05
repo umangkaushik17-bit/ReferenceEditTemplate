@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from typing import Any
 
 import cv2
@@ -32,6 +34,122 @@ def _auto_find_reference(ref_dir: str = "00_reference_style") -> str | None:
         if f.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm"):
             return str(f)
     return None
+
+
+def _sample_edit_frame_at_time(
+    t: float,
+    plan_segs: list[dict[str, Any]],
+    target_w: int,
+    target_h: int,
+    cutouts_dir: str = "03_processed_vfx/cutouts",
+    titles_dir: str = "03_processed_vfx/rendered_titles",
+    dna: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Sample frame at timeline time `t` from mixed media (images + video clips) and overlays."""
+    seg = next((s for s in plan_segs if float(s.get("timeline_start_sec", 0.0)) <= t < float(s.get("timeline_end_sec", 0.0))), None)
+    if seg is None and plan_segs:
+        seg = plan_segs[-1]
+    if seg is None:
+        return np.zeros((target_h, target_w, 3), dtype=np.uint8)
+
+    src_p = seg.get("source_path") or seg.get("assigned_clip") or ""
+    cand_p = Path(src_p)
+    if not cand_p.exists():
+        for d in ("01_raw_media/a_roll", "01_raw_media/b_roll", "01_raw_media"):
+            alt = Path(d) / Path(src_p).name
+            if alt.exists():
+                cand_p = alt
+                break
+
+    is_image = seg.get("is_image", False) or cand_p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+    fr_raw = None
+    if cand_p.exists():
+        if is_image:
+            try:
+                from PIL import Image, ImageOps
+                pim = ImageOps.exif_transpose(Image.open(cand_p)).convert("RGB")
+                fr_raw = cv2.cvtColor(np.array(pim), cv2.COLOR_RGB2BGR)
+            except Exception:
+                fr_raw = cv2.imread(str(cand_p))
+        else:
+            cap = cv2.VideoCapture(str(cand_p))
+            if cap.isOpened():
+                s_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                t_in = float(seg.get("recommended_in_sec", 0.0))
+                t_seg_start = float(seg.get("timeline_start_sec", 0.0))
+                t_src = max(0.0, t_in + (t - t_seg_start))
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t_src * s_fps)))
+                ok, f = cap.read()
+                if ok and f is not None:
+                    fr_raw = f
+                cap.release()
+
+    if fr_raw is None:
+        fr_raw = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+
+    sh, sw = fr_raw.shape[:2]
+    mplan = seg.get("motion_plan", {})
+    fit_mode = str(mplan.get("fit_mode") or "cover_no_stretch")
+    if fit_mode == "fit_blur_dual_layer":
+        bg = cv2.resize(fr_raw, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        bg = cv2.GaussianBlur(bg, (61, 61), 0)
+        fr_base = (bg.astype(np.float32) * 0.48).astype(np.uint8)
+        scale_f = min(target_w / max(1, sw), target_h / max(1, sh))
+        rw, rh = int(round(sw * scale_f)), int(round(sh * scale_f))
+        fg = cv2.resize(fr_raw, (rw, rh), interpolation=cv2.INTER_AREA)
+        x0 = max(0, (target_w - rw) // 2)
+        y0 = max(0, (target_h - rh) // 2)
+        fr_base[y0 : y0 + rh, x0 : x0 + rw] = fg
+    else:
+        scale = max(target_w / max(1, sw), target_h / max(1, sh))
+        rw, rh = int(round(sw * scale)), int(round(sh * scale))
+        fr_scaled = cv2.resize(fr_raw, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        x0 = max(0, (rw - target_w) // 2)
+        y0 = max(0, (rh - target_h) // 2)
+        fr_base = fr_scaled[y0 : y0 + target_h, x0 : x0 + target_w].copy()
+
+    # Track V3 cutout overlay
+    slot_id = seg.get("slot_id")
+    if slot_id is not None and Path(cutouts_dir).exists():
+        for c_mov in Path(cutouts_dir).glob(f"*slot_{int(slot_id):02d}*.mov"):
+            cap_c = cv2.VideoCapture(str(c_mov))
+            if cap_c.isOpened():
+                c_fps = float(cap_c.get(cv2.CAP_PROP_FPS) or 30.0)
+                t_seg_start = float(seg.get("timeline_start_sec", 0.0))
+                c_t = max(0.0, t - t_seg_start)
+                cap_c.set(cv2.CAP_PROP_POS_FRAMES, int(round(c_t * c_fps)))
+                ok_c, f_c = cap_c.read()
+                cap_c.release()
+                if ok_c and f_c is not None:
+                    if f_c.shape[:2] != (target_h, target_w):
+                        f_c = cv2.resize(f_c, (target_w, target_h))
+                    mask = (cv2.cvtColor(f_c, cv2.COLOR_BGR2GRAY) > 10).astype(np.float32)[:, :, None]
+                    fr_base = (fr_base * (1.0 - mask) + f_c * mask).astype(np.uint8)
+            break
+
+    # Track V4 kinetic typography overlay
+    if dna and Path(titles_dir).exists():
+        typo_evs = dna.get("layer_3_aesthetic_typography_and_color", {}).get("typography", {}).get("events", [])
+        for ev in typo_evs:
+            t_s = float(ev.get("start_sec", 0.0))
+            t_e = float(ev.get("end_sec", 0.0))
+            if t_s <= t <= t_e:
+                idx = ev.get("slot_index", 1)
+                matches = list(Path(titles_dir).glob(f"title_{idx:02d}_*.mov"))
+                if matches:
+                    cap_t = cv2.VideoCapture(str(matches[0]))
+                    if cap_t.isOpened():
+                        t_fps = float(cap_t.get(cv2.CAP_PROP_FPS) or 30.0)
+                        cap_t.set(cv2.CAP_PROP_POS_FRAMES, int(round((t - t_s) * t_fps)))
+                        ok_t, f_t = cap_t.read()
+                        cap_t.release()
+                        if ok_t and f_t is not None:
+                            if f_t.shape[:2] != (target_h, target_w):
+                                f_t = cv2.resize(f_t, (target_w, target_h))
+                            fr_base = cv2.add(fr_base, f_t)
+                break
+
+    return fr_base
 
 
 def _decode_cutout_alpha_top_margins(cutout_mov: Path) -> list[float]:
@@ -212,22 +330,38 @@ def verify_edit_against_reference(
     translucent_glass_verified = True
     strobe_blink_verified = True
 
-    if rendered_video_path and Path(rendered_video_path).exists() and Path(ref_video_path).exists():
+    if Path(ref_video_path).exists():
         cap_r = cv2.VideoCapture(str(ref_video_path))
-        cap_e = cv2.VideoCapture(str(rendered_video_path))
+        use_rendered_mp4 = bool(rendered_video_path and Path(rendered_video_path).exists())
+        cap_e = cv2.VideoCapture(str(rendered_video_path)) if use_rendered_mp4 else None
         r_fps = float(cap_r.get(cv2.CAP_PROP_FPS) or 30.0)
-        e_fps = float(cap_e.get(cv2.CAP_PROP_FPS) or 30.0)
+        e_fps = float(cap_e.get(cv2.CAP_PROP_FPS) or 30.0) if cap_e else seq_fps
         n_r = int(cap_r.get(cv2.CAP_PROP_FRAME_COUNT) or 300)
         dur_r = n_r / max(1.0, r_fps)
 
+        target_res = plan.get("sequence_config", {}).get("target_resolution") or dna.get("spatial_geometry", {}).get("container_resolution", [720, 1280])
+        target_w, target_h = int(target_res[0]), int(target_res[1])
+
+        if target_h > target_w:
+            th = 360
+            tw = max(160, int(round(th * target_w / target_h)))
+        else:
+            tw = 360
+            th = max(160, int(round(tw * target_h / target_w)))
+
         sample_ts = np.linspace(0.20, max(0.5, dur_r - 0.8), 12)
         pairs = []
-        tw, th = 360, 202
         for t in sample_ts:
             cap_r.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * r_fps)))
             ok1, fr_r = cap_r.read()
-            cap_e.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * e_fps)))
-            ok2, fr_e = cap_e.read()
+
+            if cap_e is not None:
+                cap_e.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * e_fps)))
+                ok2, fr_e = cap_e.read()
+            else:
+                fr_e = _sample_edit_frame_at_time(t, plan_segs, target_w, target_h, cutouts_dir=cutouts_dir, dna=dna)
+                ok2 = fr_e is not None
+
             t_r = cv2.resize(fr_r, (tw, th)) if (ok1 and fr_r is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
             t_e = cv2.resize(fr_e, (tw, th)) if (ok2 and fr_e is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
 
@@ -238,14 +372,21 @@ def verify_edit_against_reference(
                 if top_r_luma >= 85.0 and top_e_luma < 18.0:
                     upper_border_anomalies.append({"time_sec": round(float(t), 2), "ref_top_luma": round(top_r_luma, 1), "edit_top_luma": round(top_e_luma, 1)})
 
-            cv2.rectangle(t_r, (0, 0), (155, 24), (0, 0, 0), -1)
-            cv2.putText(t_r, f"REF @{t:.2f}s", (5, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1, cv2.LINE_AA)
-            cv2.rectangle(t_e, (0, 0), (165, 24), (0, 0, 0), -1)
-            cv2.putText(t_e, f"EDIT @{t:.2f}s", (5, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (100, 255, 100), 1, cv2.LINE_AA)
+            cv2.rectangle(t_r, (0, 0), (tw, 24), (0, 0, 0), -1)
+            cv2.putText(t_r, f"REF @{t:.2f}s", (5, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 255, 255), 1, cv2.LINE_AA)
+            cv2.rectangle(t_e, (0, 0), (tw, 24), (0, 0, 0), -1)
+            cv2.putText(t_e, f"EDIT @{t:.2f}s", (5, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (100, 255, 100), 1, cv2.LINE_AA)
             pairs.append(np.hstack([t_r, t_e]))
+
         cap_r.release()
-        cap_e.release()
-        rows = [np.hstack([pairs[2 * i], pairs[2 * i + 1]]) for i in range(6)]
+        if cap_e is not None:
+            cap_e.release()
+
+        if target_h > target_w and len(pairs) == 12:
+            rows = [np.hstack(pairs[4 * i : 4 * i + 4]) for i in range(3)]
+        else:
+            rows = [np.hstack([pairs[2 * i], pairs[2 * i + 1]]) for i in range(len(pairs) // 2)]
+
         Path(sheet_path).parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(sheet_path), np.vstack(rows), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
@@ -341,7 +482,11 @@ def main() -> None:
     for k, v in rep["checks"].items():
         print(f"  - {k}: passed={v['passed']}")
     if not rep["overall_passed"]:
+        if "torch" in sys.modules:
+            os._exit(1)
         raise SystemExit(1)
+    if "torch" in sys.modules:
+        os._exit(0)
 
 
 if __name__ == "__main__":

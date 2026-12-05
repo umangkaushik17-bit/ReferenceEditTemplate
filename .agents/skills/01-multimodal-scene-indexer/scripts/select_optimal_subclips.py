@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -35,6 +36,119 @@ from virtual_scopes import (  # noqa: E402
 )
 
 _CLIP_ANALYSIS_CACHE: dict[str, dict[str, Any]] = {}
+_COLOR_TRANSFER_CACHE: dict[str, str] = {}
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _probe_color_transfer_fast(clip_obj: dict[str, Any]) -> str:
+    """Detect Rec. 2100 HLG (arib-std-b67), Rec. 709, or sRGB for color-batch grouping."""
+    cached_ct = clip_obj.get("color_transfer")
+    if cached_ct:
+        return str(cached_ct)
+    p_str = str(clip_obj.get("path") or clip_obj.get("source_path") or "")
+    if not p_str:
+        return "bt709"
+    if clip_obj.get("is_image") or Path(p_str).suffix.lower() in _IMAGE_EXTS:
+        return "srgb"
+    if p_str in _COLOR_TRANSFER_CACHE:
+        return _COLOR_TRANSFER_CACHE[p_str]
+    ct = "bt709"
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=color_transfer",
+                "-of",
+                "default=nw=1:nk=1",
+                p_str,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        val = (res.stdout or "").strip().lower()
+        if val:
+            ct = val
+    except Exception:
+        pass
+    _COLOR_TRANSFER_CACHE[p_str] = ct
+    return ct
+
+
+def _assign_lighting_groups(
+    slot_assignments: list[dict[str, Any]],
+    clip_meta_by_name: dict[str, dict[str, Any]],
+    max_groups: int = 5,
+) -> dict[str, Any]:
+    """Cluster planned clips into <= max_groups lighting buckets and elect 1 hero anchor per group."""
+    raw_groups: dict[str, list[dict[str, Any]]] = {}
+    for seg in slot_assignments:
+        cmeta = clip_meta_by_name.get(seg.get("assigned_clip", ""), {})
+        scopes = cmeta.get("scopes_baseline", {})
+        lu = scopes.get("luma_ire", {})
+        cast = scopes.get("rgb_parade_cast", {})
+        env = cmeta.get("environment", {})
+        ct = seg.get("color_transfer") or _probe_color_transfer_fast(cmeta or seg)
+        seg["color_transfer"] = ct
+
+        mid = float(lu.get("p50_mid", 50.0))
+        warm_delta = float(cast.get("r_bias", 0.0)) - float(cast.get("b_bias", 0.0))
+        scene = str(env.get("scene_category") or "")
+        env_tag = "outdoor" if "outdoor" in scene else "indoor"
+
+        if ct == "arib-std-b67":
+            base_grp = f"hlg_{env_tag}_{'warm' if warm_delta >= 2.0 else 'neutral'}"
+        else:
+            luma_tag = "dark" if mid < 46.0 else ("bright" if mid > 57.0 else "balanced")
+            tone_tag = "warm" if warm_delta >= 3.0 else ("cool" if warm_delta < 0.8 else "neutral")
+            base_grp = f"{env_tag}_{luma_tag}_{tone_tag}"
+
+        seg["_raw_lighting_group"] = base_grp
+        seg["_mid_ire"] = mid
+        raw_groups.setdefault(base_grp, []).append(seg)
+
+    # Merge smallest non-HLG groups if total exceeds max_groups
+    ordered_keys = sorted(raw_groups.keys(), key=lambda k: (0 if k.startswith("hlg_") else 1, -len(raw_groups[k])))
+    kept_keys = ordered_keys[:max_groups]
+    for extra_k in ordered_keys[max_groups:]:
+        extra_segs = raw_groups.pop(extra_k)
+        avg_mid = float(np.mean([s["_mid_ire"] for s in extra_segs]))
+        best_target = min(
+            kept_keys,
+            key=lambda k: abs(float(np.mean([s["_mid_ire"] for s in raw_groups[k]])) - avg_mid)
+            + (100.0 if k.startswith("hlg_") != extra_k.startswith("hlg_") else 0.0),
+        )
+        raw_groups[best_target].extend(extra_segs)
+
+    group_summary: dict[str, Any] = {}
+    for g_idx, g_name in enumerate(sorted(raw_groups.keys()), start=1):
+        members = raw_groups[g_name]
+        # Elect the member with highest quality_score & non-clipped midtones as hero
+        hero_seg = max(
+            members,
+            key=lambda s: float(s.get("quality_score", 0.0)) - abs(float(s.get("_mid_ire", 50.0)) - 52.0) * 0.01,
+        )
+        hero_slot = int(hero_seg["slot_id"])
+        for s in members:
+            s["lighting_group_id"] = g_name
+            s["is_hero_color_anchor"] = int(s["slot_id"]) == hero_slot
+            s.pop("_raw_lighting_group", None)
+            s.pop("_mid_ire", None)
+        group_summary[g_name] = {
+            "group_index": g_idx,
+            "hero_slot_id": hero_slot,
+            "hero_clip": hero_seg.get("assigned_clip"),
+            "color_transfer": hero_seg.get("color_transfer"),
+            "member_slots": [int(s["slot_id"]) for s in members],
+            "clip_count": len(members),
+        }
+    return group_summary
 
 
 def compute_focus_score(gray: np.ndarray) -> float:
@@ -187,6 +301,7 @@ def analyze_clip_moments(
     if data is None:
         return None
 
+    is_img = bool(data.get("is_image", False)) or Path(clip_path).suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}
     dur = data["dur"]
     fps = data["fps"]
     times = np.array(data["times"], dtype=np.float64)
@@ -196,6 +311,44 @@ def analyze_clip_moments(
     t_limit = min(dur, max_out_sec) if max_out_sec is not None else dur
     eff_target = min(max(0.08, float(target_duration)), max(0.08, t_limit - min_in_sec - 0.05))
     max_start = max(min_in_sec, t_limit - eff_target)
+
+    if is_img:
+        # Still frame image: fixed at t_in = 0.0 with target duration
+        p_cov = round(float(data["person_covs"][0]), 2) if data.get("person_covs") else 0.0
+        p_al = round(float(data["person_aligns"][0]), 3) if data.get("person_aligns") else 0.0
+        p_hm = round(float(data["person_head_margins"][0]), 2) if data.get("person_head_margins") else 100.0
+        img_score = 0.85
+        if require_person:
+            if p_cov < min_person_pct or p_hm < 2.0:
+                img_score -= 2.5
+            else:
+                img_score += 0.45 * min(1.0, p_cov / 15.0) + 0.35 * p_al
+
+        out_s = snap_time_to_frame(eff_target, fps)
+        return {
+            "file_path": Path(clip_path).as_posix(),
+            "source_duration_sec": round(dur, 3),
+            "source_fps": round(fps, 3),
+            "recommended_in_sec": 0.0,
+            "recommended_out_sec": round(out_s, 3),
+            "recommended_in_ticks": 0,
+            "recommended_out_ticks": seconds_to_premiere_ticks(out_s),
+            "target_duration_sec": round(target_duration, 3),
+            "quality_score": round(float(img_score), 3),
+            "is_image": True,
+            "metrics": {
+                "stability": 1.0,
+                "focus": round(float(data["focus"][0]), 3) if data.get("focus") else 0.85,
+                "composition": round(float(data["comp"][0]), 3) if data.get("comp") else 0.80,
+                "exposure": round(float(data["exp"][0]), 3) if data.get("exp") else 0.85,
+                "peak_action_offset_sec": 0.0,
+                "person_coverage_pct": p_cov,
+                "person_alignment": p_al,
+                "top_head_margin_pct": p_hm,
+                "head_safe": bool(p_hm >= 2.0),
+                "is_still_frame": True,
+            },
+        }
 
     grid_step = min(0.30, max(0.10, eff_target * 0.75))
     candidates = np.arange(min_in_sec, max_start + 1e-6, grid_step)
@@ -513,6 +666,7 @@ def _preload_cache_from_raw_index(raw_idx: dict[str, Any]) -> None:
             "frames": [],
             "dur": dur,
             "fps": fps,
+            "is_image": bool(c.get("is_image", False)),
             "focus": [0.82] * n_pts,
             "comp": [0.80] * n_pts,
             "exp": [0.85] * n_pts,
@@ -587,6 +741,18 @@ def build_optimal_timeline_plan(
     used_clip_counts: dict[str, int] = {}
     prev_cam_motion: str | None = None
 
+    typo_plan = dna.get("layer_3_aesthetic_typography_and_color", {}).get("typography", {})
+    typo_events = typo_plan.get("events", []) if isinstance(typo_plan, dict) else []
+    typo_slot_ids: set[int] = set()
+    for t in typo_events:
+        t_s = float(t.get("start_sec", 0.0))
+        t_e = float(t.get("end_sec", 0.0))
+        for sl in slots:
+            s_s = float(sl.get("start_sec", 0.0))
+            s_e = float(sl.get("end_sec", 0.0))
+            if max(s_s, t_s) < min(s_e, t_e) + 1e-4:
+                typo_slot_ids.add(int(sl["segment_id"]))
+
     def _pick_clip(
         pool: list[dict[str, Any]],
         slot_obj: dict[str, Any] | None = None,
@@ -599,8 +765,14 @@ def build_optimal_timeline_plan(
             scored.append((c, sem_aff, combined))
 
         if prefer_person:
+            person_candidates = [
+                item
+                for item in scored
+                if item[0].get("person_tracking", {}).get("max_person_coverage_pct", 0.0) >= 2.0
+            ]
+            cand_pool = person_candidates if person_candidates else scored
             best = sorted(
-                scored,
+                cand_pool,
                 key=lambda item: (
                     used_clip_counts.get(item[0]["file_name"], 0)
                     if item[0].get("role") == "b_roll"
@@ -659,7 +831,8 @@ def build_optimal_timeline_plan(
     for sl in slots:
         seg_id_cur = int(sl["segment_id"])
         panel_info = panel_overlays_by_seg.get(seg_id_cur)
-        req_person = bool(sl.get("mask_transitions"))
+        is_depth_sandwich = (seg_id_cur in typo_slot_ids) or bool(sl.get("mask_transitions"))
+        req_person = is_depth_sandwich or bool(sl.get("require_person", False))
         slot_dur = max(0.15, float(sl.get("duration_sec", 0.5)))
 
         if carry_over_continuity is not None:
@@ -766,6 +939,17 @@ def build_optimal_timeline_plan(
                 }
             )
 
+        spatial_cfg = dna.get("spatial_geometry", {})
+        rec_cfg = spatial_cfg.get("recommended_landscape_adaptation", {})
+        t_res = rec_cfg.get("target_resolution", spatial_cfg.get("container_resolution", [1080, 1920]))
+        t_w, t_h = max(1, int(t_res[0])), max(1, int(t_res[1]))
+        sw_c = int(chosen.get("width") or t_w)
+        sh_c = int(chosen.get("height") or t_h)
+        is_img = bool(chosen.get("is_image", False))
+        wide_photo_in_portrait = is_img and (t_h > t_w) and ((sw_c / max(1, sh_c)) > (t_w / t_h) * 1.25)
+        fit_mode = "fit_blur_dual_layer" if wide_photo_in_portrait else "cover_no_stretch"
+        enable_ken_burns = is_img or (tl_dur >= 2.4 and not strips.get("detected"))
+
         assignment = {
             "slot_id": sl["segment_id"],
             "timeline_start_sec": round(tl_start, 3),
@@ -778,10 +962,16 @@ def build_optimal_timeline_plan(
             "is_beat_locked": sl.get("is_beat_locked", False),
             "speed_ramp": sr_info,
             "require_person": req_person,
+            "is_depth_sandwich": is_depth_sandwich,
+            "is_image": is_img,
             "assigned_clip": chosen["file_name"],
             "assigned_role": chosen["role"],
             "source_path": chosen["path"],
+            "source_width": sw_c,
+            "source_height": sh_c,
             "source_fps": chosen["fps"],
+            "has_audio": bool(chosen.get("has_audio", False)),
+            "color_transfer": _probe_color_transfer_fast(chosen),
             "shot_scale": chosen.get("shot_semantics", {}).get("shot_scale"),
             "camera_motion": chosen.get("shot_semantics", {}).get("camera_motion"),
             "theme_fit_score": chosen.get("theme_fit_score"),
@@ -792,6 +982,14 @@ def build_optimal_timeline_plan(
             "recommended_out_ticks": opt["recommended_out_ticks"] if opt else seconds_to_premiere_ticks(min(chosen["duration_sec"], slot_dur)),
             "quality_score": opt["quality_score"] if opt else 0.0,
             "metrics": opt["metrics"] if opt else {},
+            "motion_plan": {
+                "fit_mode": fit_mode,
+                "scale_start_pct": 100.0,
+                "scale_end_pct": 104.0 if enable_ken_burns else 100.0,
+                "fade_in_frames": 12 if sl["segment_id"] == slots[0]["segment_id"] else 0,
+                "fade_out_frames": 20 if sl["segment_id"] == slots[-1]["segment_id"] else 0,
+                "dissolve_in_frames": 0,
+            },
         }
         slot_assignments.append(assignment)
         if opt:
@@ -799,6 +997,8 @@ def build_optimal_timeline_plan(
                 {
                     "slot_id": sl["segment_id"],
                     "clip": chosen["file_name"],
+                    "is_image": bool(chosen.get("is_image", False)),
+                    "is_depth_sandwich": is_depth_sandwich,
                     "role": chosen["role"],
                     "in_sec": opt["recommended_in_sec"],
                     "out_sec": opt["recommended_out_sec"],
@@ -829,8 +1029,12 @@ def build_optimal_timeline_plan(
         "strip_opening_allocations": strip_allocations,
         "optimized_subclips": subclips_report,
     }
+    clip_meta_by_name = {c["file_name"]: c for c in all_clips}
+    color_groups_summary = _assign_lighting_groups(slot_assignments, clip_meta_by_name, max_groups=5)
+
     timeline_plan = {
-        "schema_version": "2.1",
+        "schema_version": "4.0-hybrid-raw",
+        "raw_media_linked": True,
         "sequence_config": {
             "target_resolution": rec_adapt.get("target_resolution", spatial.get("container_resolution", [1080, 1920])),
             "target_fps": seq_fps,
@@ -849,9 +1053,10 @@ def build_optimal_timeline_plan(
         "typography_plan": typo_plan,
         "audio_plan": dna.get("layer_2_acoustic_architecture", {}),
         "a2_sfx_plan": a2_sfx_plan,
+        "color_groups": color_groups_summary,
         "color_grade_plan": {
-            "pass_1_strategy": "normalize_each_clip_via_02_analysis/color_telemetry.json",
-            "pass_2_strategy": "match_all_broll_and_strips_to_hero_a_roll_green_luma",
+            "pass_1_strategy": "hero_grouped_lumetri_via_plan_premiere_color_batches",
+            "pass_2_strategy": "match_all_broll_and_groups_to_hero_via_copy_effect_values",
             "pass_3_track_v4_lumetri_matrix": dna.get("layer_3_aesthetic_typography_and_color", {}).get("lumetri_matrix", {}),
         },
         "timeline_segments": slot_assignments,

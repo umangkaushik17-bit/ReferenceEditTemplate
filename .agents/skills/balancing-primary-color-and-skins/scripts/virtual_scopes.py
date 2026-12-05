@@ -637,19 +637,19 @@ def main() -> None:
     subdirs = [d for d in sorted(root.iterdir()) if d.is_dir()] if root.exists() else []
     if subdirs:
         for folder in subdirs:
-            frames = sorted(list(folder.glob("*.webp")) + list(folder.glob("*.png")) + list(folder.glob("*.jpg")))
+            frames = sorted([f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in (".webp", ".png", ".jpg", ".jpeg")])
             img = _select_representative_frame(frames)
             if img is not None:
                 telemetry[folder.name] = analyze_frame_scopes(img, auto_crop_active=auto_crop)
             else:
-                vids = sorted(list(folder.glob("*.mp4")) + list(folder.glob("*.mov")))
+                vids = sorted([f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm")])
                 for v in vids:
                     sc = analyze_video_file_scopes(str(v), auto_crop_active=auto_crop)
                     if sc:
                         telemetry[v.stem] = sc
     elif root.exists():
-        frames = sorted(list(root.glob("*.webp")) + list(root.glob("*.png")) + list(root.glob("*.jpg")))
-        vids = sorted(list(root.glob("*.mp4")) + list(root.glob("*.mov")))
+        frames = sorted([f for f in root.iterdir() if f.is_file() and f.suffix.lower() in (".webp", ".png", ".jpg", ".jpeg")])
+        vids = sorted([f for f in root.iterdir() if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm")])
         if len(frames) > 1 and not all(f.stem.startswith(("frame_", "thumb_")) or f.stem.isdigit() for f in frames):
             for f in frames:
                 img = cv2.imread(str(f))
@@ -681,3 +681,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    import os
+    os._exit(0)

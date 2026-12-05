@@ -1407,7 +1407,7 @@ def _detect_typography(scan: dict[str, Any], video_path: str) -> dict[str, Any]:
         else:
             reveal_effect = "step_cut_no_fade"
 
-        end_f = min(n_frames - 1, smps[-1]["frame"] + sample_step // 2)
+        end_f = min(n_frames - 1, max(onset_f + int(round(fps * 0.8)), smps[-1]["frame"] + sample_step // 2))
         y_center_pct = round(((by + bh / 2.0) / H) * 100.0, 1)
         pos_zone = "upper_third" if y_center_pct < 38.0 else ("lower_third" if y_center_pct > 62.0 else "center")
         text_clean = best_s["text"]

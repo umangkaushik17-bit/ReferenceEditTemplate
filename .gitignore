@@ -10,14 +10,18 @@ _archive/
 02_analysis/*
 !02_analysis/.gitkeep
 
-# Rendered VFX, cutouts, captions, and intermediate scratch files
+# Rendered VFX, cutouts, captions, exports, and intermediate scratch files
 03_processed_vfx/**/*
 !03_processed_vfx/**/
 !03_processed_vfx/**/.gitkeep
+05_exports/*
+!05_exports/.gitkeep
+scratch/
 
-# Extracted reference music beds
+# Extracted reference music beds & project-generated LUTs
 04_assets/music/*
 !04_assets/music/.gitkeep
+04_assets/luts/*.cube
 
 # Generic video / audio / Premiere project artifacts
 *.mp4

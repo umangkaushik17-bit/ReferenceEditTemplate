@@ -24,4 +24,11 @@ python .agents/skills/01-multimodal-scene-indexer/scripts/select_optimal_subclip
 - **Visual Theme Filter:** Automatically excludes off-theme indoor/enclosed shots when `style_dna.json` specifies `outdoor_scene_consistency_required: true`.
 - **Subject Verification Gate:** Slots tagged with `mask_transitions` (`require_person: true`) exclusively select windows verified by DeepLabV3 to contain `>= 2.0%` foreground human subject coverage (preventing empty-grass masks).
 - **Adaptive Micro-Cut & Disjoint Reuse:** Scales optical-flow + Laplacian + composition + exposure sampling up to `>= 10 fps` for fast `< 0.6s` beat cuts and enforces non-overlapping `exclude_windows` whenever clips are reused across rapid beat montages.
-- Emits both `02_analysis/optimal_subclips.json` and pre-flight `02_analysis/timeline_plan.json` (with un-letterboxed target canvas & native `recommended_sequence_fps`).
+- Emits both `02_analysis/optimal_subclips.json` and pre-flight `02_analysis/timeline_plan.json` (`4.0-hybrid-raw` with raw-linked handles, `lighting_group_id` clustering, `motion_plan`, and native `recommended_sequence_fps`).
+
+## Step 3 — Build Native Hybrid Editable Premiere XML (`build_editable_premiere_xml.py`)
+```powershell
+python .agents/skills/01-multimodal-scene-indexer/scripts/build_editable_premiere_xml.py --plan 02_analysis/timeline_plan.json --style_dna 02_analysis/style_dna.json --raw_index 02_analysis/raw_scene_index.json --out 02_analysis/premiere_editable_timeline.xml
+```
+- Links `V1`/`V2` and `A1` directly to original `01_raw_media/` files (full source handles, `cover_no_stretch` scale, native `Basic Motion` photo zooms, `fit_blur_dual_layer` wide-photo blurred backgrounds, `Opacity` fades, muted-by-default `A1` camera audio, and uncut `A3` music with XML fade keyframes).
+- Emits companion `02_analysis/color_group_manifest.json` (and `mogrt_placement_manifest.json` when `.mogrt` files exist).

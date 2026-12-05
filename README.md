@@ -153,9 +153,10 @@ flowchart TD
 - Evaluates timing alignment, split symmetry, zero-jump motion continuity, alpha head safety, and typography contrast in Python before timeline assembly.
 - Replaces 12+ multi-megapixel image reads with **1 single combined QA sheet (`02_analysis/one_shot_qa_sheet.jpg`)**, slashing token consumption by ~80%.
 
-### Pillar 4: 100% Native Editable Multi-Track Assembly (`build_editable_premiere_xml.py`)
-- Bypasses known Premiere Pro 26.5.3 QE DOM bugs (`set_item_in_out` edge lockups, `trim_clip` no-ops, modal `export_frame` freezes).
-- Generates a complete Final Cut Pro 7 XML interchange (`02_analysis/premiere_editable_timeline.xml`) linking original camera files, native Premiere `Crop` and `Motion` effects, `Difference` composite modes, and 3D `.cube` LUTs.
+### Pillar 4: Hybrid Raw-Linked Multi-Track Assembly (`build_editable_premiere_xml.py` v4.0)
+- Bypasses Premiere Pro 26.5.3 QE DOM bugs (`set_item_in_out` edge lockups, `trim_clip` no-ops, `add_adjustment_layer` & `apply_lut` DOM errors, modal `export_frame` freezes).
+- Generates a complete Final Cut Pro 7 XML (`02_analysis/premiere_editable_timeline.xml`) linking **directly to raw camera footage & `.jpeg` photos** (full source trim handles, `cover_no_stretch` scaling, `fit_blur_dual_layer` dual-track wide photo framing, native `Basic Motion` & `Opacity` keyframes, muted-by-default `A1` camera audio, and uncut `A3` music), while keeping AI cutouts (`V3`) and kinetic titles/`MOGRTs` (`V4`) on independent upper tracks.
+- Pairs with `plan_premiere_color_batches.py` for Flash-delegated `batch_apply_effect` -> 4–5 lighting heroes -> `copy_effect_values` grading (~70% fewer color MCP calls) verified via `capture_frame` + `virtual_scopes.py`.
 
 ---
 
