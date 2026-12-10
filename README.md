@@ -166,6 +166,11 @@ flowchart TD
 ├── AGENTS.md                         # Master 5-stage Autonomous Post-Production Director protocol
 ├── STEP_0_PREMIERE_MCP_SETUP.md      # Universal Step 0 guide: any IDE <-> Premiere Pro MCP
 ├── POST_MORTEM_AND_ZERO_RETAKE_PLAN.md # Root-cause post-mortem and 4-pillar architectural plan
+├── UNIVERSAL_CLIP_ANALYSIS_PLAN.md   # Device-agnostic acceleration & Cloud Proxy architecture plan
+├── hardware_config.py                # Dynamic CUDA/MPS/DML/QSV/D3D11VA/CPU router & FFmpeg pipes
+├── run_pipeline.py                   # Unified hardware-routed CLI orchestrator (+ Cloud Proxy Mode)
+├── cloud_proxy_orchestrator.py       # 360p/16kHz proxy transcoder, remote shipper & link rehydrator
+├── cloud_worker_server.py            # Deployable RunPod/Modal/HTTP GPU worker server
 ├── setup_premiere_bridge.ps1         # Windows setup, CEP diagnostics & IDE config generator
 ├── setup_premiere_bridge.sh          # macOS / Linux setup & diagnostics script
 ├── opencode.json                     # OpenCode CLI / IDE MCP configuration
@@ -245,7 +250,14 @@ Inside Premiere Pro, open **Window > Extensions > MCP for Adobe Premiere Pro** a
 
 ## 5-Stage Autonomous Execution Workflow
 
-When running a new edit with an AI assistant or via terminal:
+Or run the unified hardware-aware orchestrator (`run_pipeline.py`) to auto-route CUDA/MPS/DirectML/QSV or prompt for **Cloud Proxy Mode** (`360p / 16kHz` upload -> local high-res XML rehydration) on low-resource machines:
+```powershell
+python run_pipeline.py --mode auto
+# Or force Cloud Proxy Offload:
+python run_pipeline.py --mode cloud --endpoint https://<your-gpu-worker>/analyze
+```
+
+When running a new edit manually or step-by-step:
 
 1. **Stage 1 — Reference Deconstruction & Raw Media Indexing:**
    ```bash

@@ -14,20 +14,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import numpy as np
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parents[3]
 _SCOPES_DIR = _SCRIPTS_DIR.parents[1] / "balancing-primary-color-and-skins" / "scripts"
-for _p in (str(_SCRIPTS_DIR), str(_SCOPES_DIR)):
+for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR), str(_SCOPES_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from hardware_config import get_optimal_batch_size  # noqa: E402
 from index_raw_media import _get_deeplab_person_model  # noqa: E402
 from virtual_scopes import (  # noqa: E402
     adaptive_sample_frames,
@@ -176,33 +179,66 @@ def compute_exposure_score(gray: np.ndarray) -> float:
     return float(max(0.0, mid_fit - 1.5 * clip_hi - 1.2 * clip_lo))
 
 
-def _estimate_person_coverage(frame_bgr: np.ndarray) -> tuple[float, float, float]:
-    """Return (person_coverage_pct, center_alignment_0_to_1, top_head_margin_pct) for a BGR frame on GPU/CPU."""
+def _estimate_person_coverage_batch(frames_bgr: list[np.ndarray]) -> tuple[list[float], list[float], list[float]]:
+    """Run batched DeepLabV3 inference via torch.stack([N, 3, H, W]) across candidate frames."""
+    if not frames_bgr:
+        return [], [], []
     bundle = _get_deeplab_person_model()
     if bundle is None:
-        return 0.0, 0.0, 100.0
+        n = len(frames_bgr)
+        return [0.0] * n, [0.0] * n, [100.0] * n
+
     import torch
     from PIL import Image
 
-    model, preprocess, _, device = bundle
-    small = cv2.resize(frame_bgr, (320, max(180, int(round(320 * frame_bgr.shape[0] / max(1, frame_bgr.shape[1]))))))
-    pil_img = Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
-    inp = preprocess(pil_img).unsqueeze(0)
-    if device is not None:
-        inp = inp.to(device)
+    model, preprocess, dev_name, device = bundle
+    ref_h, ref_w = frames_bgr[0].shape[:2]
+    target_w = 320
+    target_h = max(180, (int(round(target_w * ref_h / max(1, ref_w))) // 8) * 8)
+
+    tensors = []
+    for fr in frames_bgr:
+        small = cv2.resize(fr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        pil_img = Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+        tensors.append(preprocess(pil_img))
+
+    batch_tensor = torch.stack(tensors, dim=0)
+    batch_size = get_optimal_batch_size(dev_name)
+    preds_list: list[np.ndarray] = []
     with torch.no_grad():
-        preds = model(inp)["out"][0].argmax(0).byte().cpu().numpy()
-    mask = preds == 15
-    cov_pct = float(np.mean(mask) * 100.0)
-    if cov_pct < 0.4:
-        return round(cov_pct, 2), 0.0, 100.0
-    mh, mw = mask.shape[:2]
-    ys, xs = np.where(mask)
-    top_margin_pct = round(float(ys.min()) / max(1, mh) * 100.0, 2)
-    cx = float(np.mean(xs) / max(1, mw))
-    cy = float(np.mean(ys) / max(1, mh))
-    align = max(0.0, 1.0 - (abs(cx - 0.5) * 1.4 + abs(cy - 0.52) * 0.8))
-    return round(cov_pct, 2), round(align, 3), top_margin_pct
+        for i in range(0, len(tensors), batch_size):
+            chunk = batch_tensor[i : i + batch_size]
+            if device is not None:
+                chunk = chunk.to(device)
+            out = model(chunk)["out"]
+            preds_list.append(out.argmax(1).byte().cpu().numpy())
+
+    all_preds = np.concatenate(preds_list, axis=0)
+    covs, aligns, head_margins = [], [], []
+    for preds in all_preds:
+        mask = preds == 15
+        cov_pct = float(np.mean(mask) * 100.0)
+        if cov_pct < 0.4:
+            covs.append(round(cov_pct, 2))
+            aligns.append(0.0)
+            head_margins.append(100.0)
+            continue
+        mh, mw = mask.shape[:2]
+        ys, xs = np.where(mask)
+        top_margin_pct = round(float(ys.min()) / max(1, mh) * 100.0, 2)
+        cx = float(np.mean(xs) / max(1, mw))
+        cy = float(np.mean(ys) / max(1, mh))
+        align = max(0.0, 1.0 - (abs(cx - 0.5) * 1.4 + abs(cy - 0.52) * 0.8))
+        covs.append(round(cov_pct, 2))
+        aligns.append(round(align, 3))
+        head_margins.append(top_margin_pct)
+    return covs, aligns, head_margins
+
+
+def _estimate_person_coverage(frame_bgr: np.ndarray) -> tuple[float, float, float]:
+    """Return (person_coverage_pct, center_alignment_0_to_1, top_head_margin_pct) for a single BGR frame."""
+    covs, aligns, hms = _estimate_person_coverage_batch([frame_bgr])
+    return covs[0], aligns[0], hms[0]
 
 
 def _analyze_clip_cached(
@@ -210,17 +246,19 @@ def _analyze_clip_cached(
     require_person: bool = False,
     sample_fps: float = 5.0,
 ) -> dict[str, Any] | None:
-    """Decode & cache container keyframes + 4D CV scores + optional DeepLabV3 person tracks once per clip."""
+    """Decode & cache container keyframes + 4D CV scores + optional batched DeepLabV3 person tracks once per clip."""
     key = str(Path(clip_path).resolve())
     cached = _CLIP_ANALYSIS_CACHE.get(key)
     if cached is not None:
         if require_person and not cached.get("person_computed"):
-            p_covs, p_aligns, p_head_margins = [], [], []
-            for fr in cached["frames"]:
-                cov, al, hm = _estimate_person_coverage(fr)
-                p_covs.append(cov)
-                p_aligns.append(al)
-                p_head_margins.append(hm)
+            frames_for_scan = cached.get("frames") or []
+            if not frames_for_scan:
+                times_f, frames_for_scan, _ = adaptive_sample_frames(
+                    clip_path, target_width=480, sample_fps=sample_fps, max_frames=8
+                )
+                if frames_for_scan:
+                    cached["times"] = times_f
+            p_covs, p_aligns, p_head_margins = _estimate_person_coverage_batch(frames_for_scan)
             cached["person_covs"] = p_covs
             cached["person_aligns"] = p_aligns
             cached["person_head_margins"] = p_head_margins
@@ -241,9 +279,6 @@ def _analyze_clip_cached(
     exp_scores: list[float] = []
     stability_scores: list[float] = []
     motion_mags: list[float] = []
-    p_covs: list[float] = []
-    p_aligns: list[float] = []
-    p_head_margins: list[float] = []
 
     prev_gray: np.ndarray | None = None
     for frame in frames:
@@ -254,17 +289,17 @@ def _analyze_clip_cached(
         stab = 0.85
         mag = 0.0
         if prev_gray is not None:
-            flow = cv2.calcOpticalFlowFarneback(prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            flow = cv2.calcOpticalFlowFarneback(prev_gray, gray, cast(Any, None), 0.5, 3, 15, 3, 5, 1.2, 0)
             mag = float(np.median(np.sqrt(flow[..., 0] ** 2 + flow[..., 1] ** 2)))
             stab = float(max(0.0, 1.0 - (mag / 18.0)))
         stability_scores.append(stab)
         motion_mags.append(mag)
         prev_gray = gray
-        if require_person:
-            cov, al, hm = _estimate_person_coverage(frame)
-            p_covs.append(cov)
-            p_aligns.append(al)
-            p_head_margins.append(hm)
+
+    if require_person:
+        p_covs, p_aligns, p_head_margins = _estimate_person_coverage_batch(frames)
+    else:
+        p_covs, p_aligns, p_head_margins = [], [], []
 
     entry = {
         "times": times,
@@ -368,10 +403,10 @@ def analyze_clip_moments(
 
         t_mid = 0.5 * (t_s + t_e)
         probe_ts = np.array([t_s, t_mid, t_e], dtype=np.float64)
-        avg_foc = float(np.mean(np.interp(probe_ts, times, data["focus"])))
-        avg_stab = float(np.mean(np.interp(probe_ts, times, data["stab"])))
-        avg_comp = float(np.mean(np.interp(probe_ts, times, data["comp"])))
-        avg_exp = float(np.mean(np.interp(probe_ts, times, data["exp"])))
+        avg_foc = float(np.asarray(np.interp(probe_ts, times, data["focus"]), dtype=np.float64).mean())
+        avg_stab = float(np.asarray(np.interp(probe_ts, times, data["stab"]), dtype=np.float64).mean())
+        avg_comp = float(np.asarray(np.interp(probe_ts, times, data["comp"]), dtype=np.float64).mean())
+        avg_exp = float(np.asarray(np.interp(probe_ts, times, data["exp"]), dtype=np.float64).mean())
         raw_quality = 0.32 * avg_stab + 0.28 * avg_foc + 0.22 * avg_comp + 0.18 * avg_exp
 
         # Locate peak action/motion frame offset inside the window for beat-drop synchronization
@@ -539,8 +574,9 @@ def _build_a2_sfx_plan(
     typography_plan: dict[str, Any],
     seq_fps: float,
     vault_path: str = "04_assets/vault_index.json",
+    layer5_sfx: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Synthesize Track A2 SFX placements aligned 3-5 frames BEFORE visual cuts, unlocks, and title pops."""
+    """Synthesize Track A2 SFX placements aligned 3-5 frames BEFORE visual cuts, unlocks, title pops & Layer 5 cues."""
     vault_sfx: dict[str, dict[str, Any]] = {}
     vp = Path(vault_path)
     if vp.exists():
@@ -565,6 +601,10 @@ def _build_a2_sfx_plan(
     pop_ui = vault_sfx.get(
         "graphic_pop",
         {"id": "pop_click_ui_01", "filename": "04_assets/sfx/pop_click_ui_01.wav", "peak_transient_ms": 40, "recommended_gain_db": -16},
+    )
+    riser = vault_sfx.get(
+        "tension_riser",
+        {"id": "riser_swell_01", "filename": "04_assets/sfx/riser_swell_01.wav", "peak_transient_ms": 1200, "recommended_gain_db": -15},
     )
 
     pre_cut_lead_sec = 4.0 / max(24.0, seq_fps)  # 4 frames before visual cut (Rule 3 of pacing-and-retention.md)
@@ -629,6 +669,34 @@ def _build_a2_sfx_plan(
             }
         )
 
+    # 4. Layer 5 Spectrogram SFX cues (risers, whooshes, <80Hz sub-impacts)
+    for cue in layer5_sfx or []:
+        c_type = str(cue.get("type", ""))
+        peak_t = float(cue.get("peak_sec") or cue.get("time_sec") or 0.0)
+        if c_type == "frequency_riser":
+            asset = riser
+        elif c_type == "whoosh_transition":
+            asset = whoosh
+        elif c_type == "low_sub_impact":
+            asset = impact
+        else:
+            continue
+        start_s = snap_time_to_frame(max(0.0, peak_t - float(asset["peak_transient_ms"]) / 1000.0 - pre_cut_lead_sec), seq_fps)
+        if any(abs(float(p["timeline_start_sec"]) - start_s) < 0.25 and p["sfx_id"] == asset["id"] for p in placements):
+            continue
+        placements.append(
+            {
+                "track": "A2",
+                "event_type": f"layer5_{c_type}",
+                "sfx_id": asset["id"],
+                "file_path": asset.get("path") or f"04_assets/sfx/{Path(asset['filename']).name}",
+                "visual_sync_sec": round(peak_t, 3),
+                "timeline_start_sec": round(start_s, 3),
+                "timeline_start_ticks": seconds_to_premiere_ticks(start_s),
+                "gain_db": asset["recommended_gain_db"],
+            }
+        )
+
     placements.sort(key=lambda x: x["timeline_start_sec"])
     return placements
 
@@ -675,7 +743,7 @@ def _preload_cache_from_raw_index(raw_idx: dict[str, Any]) -> None:
             "person_covs": p_covs,
             "person_aligns": p_aligns,
             "person_head_margins": p_hm,
-            "person_computed": True,
+            "person_computed": not bool(pt.get("skipped", False)),
         }
 
 
@@ -744,14 +812,18 @@ def build_optimal_timeline_plan(
     typo_plan = dna.get("layer_3_aesthetic_typography_and_color", {}).get("typography", {})
     typo_events = typo_plan.get("events", []) if isinstance(typo_plan, dict) else []
     typo_slot_ids: set[int] = set()
+    explicit_typo_cutout_ids: set[int] = set()
     for t in typo_events:
         t_s = float(t.get("start_sec", 0.0))
         t_e = float(t.get("end_sec", 0.0))
+        t_cut = bool(t.get("is_depth_sandwich") or t.get("depth_sandwich") or t.get("requires_cutout"))
         for sl in slots:
             s_s = float(sl.get("start_sec", 0.0))
             s_e = float(sl.get("end_sec", 0.0))
             if max(s_s, t_s) < min(s_e, t_e) + 1e-4:
                 typo_slot_ids.add(int(sl["segment_id"]))
+                if t_cut:
+                    explicit_typo_cutout_ids.add(int(sl["segment_id"]))
 
     def _pick_clip(
         pool: list[dict[str, Any]],
@@ -828,12 +900,19 @@ def build_optimal_timeline_plan(
     }
     carry_over_continuity: dict[str, Any] | None = None
 
+    person_scan_active = bool(raw_idx.get("person_scan_active", True))
     for sl in slots:
         seg_id_cur = int(sl["segment_id"])
         panel_info = panel_overlays_by_seg.get(seg_id_cur)
-        is_depth_sandwich = (seg_id_cur in typo_slot_ids) or bool(sl.get("mask_transitions"))
-        req_person = is_depth_sandwich or bool(sl.get("require_person", False))
+        is_depth_sandwich = (
+            bool(sl.get("is_depth_sandwich"))
+            or bool(sl.get("mask_transitions"))
+            or (seg_id_cur in explicit_typo_cutout_ids)
+            or (person_scan_active and bool(person_clips) and (seg_id_cur in typo_slot_ids))
+        )
+        req_person = is_depth_sandwich or bool(sl.get("require_person", False)) or bool(sl.get("requires_cutout", False))
         slot_dur = max(0.15, float(sl.get("duration_sec", 0.5)))
+        opt: dict[str, Any] | None = None
 
         if carry_over_continuity is not None:
             # Enforce Zero-Jump 1:1 Screen-Space & Time Continuity from preceding panel slot!
@@ -902,7 +981,7 @@ def build_optimal_timeline_plan(
                 }
 
         if opt:
-            used_windows.setdefault(chosen["path"], []).append((opt["recommended_in_sec"], opt["recommended_out_sec"]))
+            used_windows.setdefault(chosen["path"], []).append((float(opt["recommended_in_sec"]), float(opt["recommended_out_sec"])))
             used_clip_counts[chosen["file_name"]] = used_clip_counts.get(chosen["file_name"], 0) + 1
 
         prev_cam_motion = chosen.get("shot_semantics", {}).get("camera_motion")
@@ -941,6 +1020,7 @@ def build_optimal_timeline_plan(
 
         spatial_cfg = dna.get("spatial_geometry", {})
         rec_cfg = spatial_cfg.get("recommended_landscape_adaptation", {})
+        ref_fps = float(spatial_cfg.get("container_fps", 30.0) or 30.0)
         t_res = rec_cfg.get("target_resolution", spatial_cfg.get("container_resolution", [1080, 1920]))
         t_w, t_h = max(1, int(t_res[0])), max(1, int(t_res[1]))
         sw_c = int(chosen.get("width") or t_w)
@@ -949,6 +1029,46 @@ def build_optimal_timeline_plan(
         wide_photo_in_portrait = is_img and (t_h > t_w) and ((sw_c / max(1, sh_c)) > (t_w / t_h) * 1.25)
         fit_mode = "fit_blur_dual_layer" if wide_photo_in_portrait else "cover_no_stretch"
         enable_ken_burns = is_img or (tl_dur >= 2.4 and not strips.get("detected"))
+
+        # Incorporate Layer 5 micro-effects (digital scale/rotation/shake + soft transition dissolve seams)
+        layer5 = dna.get("layer_5_micro_effects_and_vfx", {})
+        slot_dt = [d for d in layer5.get("digital_transforms", []) if int(d.get("slot_id", -1)) == int(sl["segment_id"])]
+        s_start_pct = 100.0
+        s_end_pct = 104.0 if enable_ken_burns else 100.0
+        rot_start_deg = 0.0
+        rot_end_deg = 0.0
+        shake_intensity = None
+        for dt_item in slot_dt:
+            eff_n = str(dt_item.get("effect", ""))
+            if eff_n in ("smooth_scale_in", "smooth_scale_out"):
+                s_start_pct = float(dt_item.get("start_scale_pct", float(dt_item.get("start_scale", 1.0)) * 100.0))
+                s_end_pct = float(dt_item.get("end_scale_pct", float(dt_item.get("end_scale", 1.0)) * 100.0))
+            elif eff_n == "digital_rotation":
+                rot_start_deg = float(dt_item.get("start_angle_deg", 0.0))
+                rot_end_deg = float(dt_item.get("end_angle_deg", 0.0))
+            elif eff_n == "camera_shake_synthetic":
+                shake_intensity = str(dt_item.get("intensity", "low"))
+
+        in_seam = next(
+            (
+                sm
+                for sm in layer5.get("transition_seams", [])
+                if isinstance(sm.get("between_slots"), list)
+                and len(sm["between_slots"]) == 2
+                and int(sm["between_slots"][1]) == int(sl["segment_id"])
+            ),
+            None,
+        )
+        dissolve_frames = 0
+        transition_type = "hard_cut"
+        blur_drop = False
+        if in_seam:
+            transition_type = str(in_seam.get("type", "hard_cut"))
+            blur_drop = bool(in_seam.get("blur_variance_drop", False))
+            if transition_type in ("cross_dissolve", "dip_to_black", "dip_to_white", "blur_whip_transition") or "dissolve" in transition_type:
+                raw_dur_f = int(in_seam.get("duration_frames", 0))
+                if raw_dur_f >= 2:
+                    dissolve_frames = max(2, int(round(raw_dur_f * (seq_fps / ref_fps))))
 
         assignment = {
             "slot_id": sl["segment_id"],
@@ -984,11 +1104,16 @@ def build_optimal_timeline_plan(
             "metrics": opt["metrics"] if opt else {},
             "motion_plan": {
                 "fit_mode": fit_mode,
-                "scale_start_pct": 100.0,
-                "scale_end_pct": 104.0 if enable_ken_burns else 100.0,
+                "scale_start_pct": round(s_start_pct, 2),
+                "scale_end_pct": round(s_end_pct, 2),
+                "rotation_start_deg": round(rot_start_deg, 2),
+                "rotation_end_deg": round(rot_end_deg, 2),
+                "synthetic_shake_intensity": shake_intensity,
                 "fade_in_frames": 12 if sl["segment_id"] == slots[0]["segment_id"] else 0,
                 "fade_out_frames": 20 if sl["segment_id"] == slots[-1]["segment_id"] else 0,
-                "dissolve_in_frames": 0,
+                "dissolve_in_frames": dissolve_frames,
+                "transition_in_type": transition_type,
+                "blur_variance_drop": blur_drop,
             },
         }
         slot_assignments.append(assignment)
@@ -1014,7 +1139,10 @@ def build_optimal_timeline_plan(
     rec_adapt = spatial.get("recommended_landscape_adaptation", {})
     typo_plan = dna.get("layer_3_aesthetic_typography_and_color", {}).get("typography", {})
     aperture_curve = temporal.get("aperture_animation", {})
-    a2_sfx_plan = _build_a2_sfx_plan(slot_assignments, aperture_curve, typo_plan, seq_fps)
+    layer5_plan = dna.get("layer_5_micro_effects_and_vfx", {})
+    a2_sfx_plan = _build_a2_sfx_plan(
+        slot_assignments, aperture_curve, typo_plan, seq_fps, layer5_sfx=layer5_plan.get("sfx_bed")
+    )
 
     # Reverse-chronological cut execution list (strictly descending t_n > ... > t_1 per premiere-dom-invariants.md)
     descending_cut_seconds = sorted(
@@ -1051,6 +1179,7 @@ def build_optimal_timeline_plan(
         "speed_ramp_plan": speed_ramp_plan,
         "punch_in_zoom_plan": punch_in_zoom_plan,
         "typography_plan": typo_plan,
+        "layer_5_micro_effects_and_vfx": layer5_plan,
         "audio_plan": dna.get("layer_2_acoustic_architecture", {}),
         "a2_sfx_plan": a2_sfx_plan,
         "color_groups": color_groups_summary,
@@ -1131,3 +1260,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

@@ -367,8 +367,8 @@ def verify_edit_against_reference(
 
             # Check 6: Upper-border black triangle/bar check (t > 1.2s where ref upper sky is bright but edit has dark notch)
             if t >= 1.2 and ok1 and ok2 and fr_r is not None and fr_e is not None:
-                top_r_luma = float(np.mean(t_r[: int(th * 0.12), int(tw * 0.25) : int(tw * 0.75)]))
-                top_e_luma = float(np.mean(t_e[: int(th * 0.12), int(tw * 0.25) : int(tw * 0.75)]))
+                top_r_luma = float(t_r[: int(th * 0.12), int(tw * 0.25) : int(tw * 0.75)].mean())
+                top_e_luma = float(t_e[: int(th * 0.12), int(tw * 0.25) : int(tw * 0.75)].mean())
                 if top_r_luma >= 85.0 and top_e_luma < 18.0:
                     upper_border_anomalies.append({"time_sec": round(float(t), 2), "ref_top_luma": round(top_r_luma, 1), "edit_top_luma": round(top_e_luma, 1)})
 

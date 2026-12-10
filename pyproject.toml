@@ -1,0 +1,29 @@
+[tool.pyrefly]
+project-includes = ["."]
+project-excludes = ["**/.venv/**", "**/node_modules/**", "_archive/**"]
+search-path = [
+  ".",
+  ".agents/skills/01-multimodal-scene-indexer/scripts",
+  ".agents/skills/03-bg-removal-compositing/scripts",
+  ".agents/skills/04-motion-graphics-remotion/scripts",
+  ".agents/skills/balancing-primary-color-and-skins/scripts",
+  ".agents/skills/reverse-engineering-style-dna/scripts",
+]
+
+[tool.ruff]
+line-length = 120
+exclude = ["_archive", ".venv", "node_modules"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
+
+[tool.pyright]
+extraPaths = [
+  ".",
+  ".agents/skills/01-multimodal-scene-indexer/scripts",
+  ".agents/skills/03-bg-removal-compositing/scripts",
+  ".agents/skills/04-motion-graphics-remotion/scripts",
+  ".agents/skills/balancing-primary-color-and-skins/scripts",
+  ".agents/skills/reverse-engineering-style-dna/scripts",
+]

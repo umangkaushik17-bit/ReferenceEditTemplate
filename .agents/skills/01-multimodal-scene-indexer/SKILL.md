@@ -7,15 +7,18 @@ description: Indexes raw media files in 01_raw_media/ into frame-accurate scene 
 
 Generates verified perception manifests across **both** `01_raw_media/a_roll/` and `01_raw_media/b_roll/` before touching the Premiere Pro timeline.
 
-## Step 1 — Index Raw Media (`index_raw_media.py`)
+## Step 1 — Index Raw Media (`index_raw_media.py` or `run_pipeline.py`)
 ```powershell
-python .agents/skills/01-multimodal-scene-indexer/scripts/index_raw_media.py --raw_dir 01_raw_media --analysis_dir 02_analysis
+python .agents/skills/01-multimodal-scene-indexer/scripts/index_raw_media.py --raw_dir 01_raw_media --analysis_dir 02_analysis --style_dna 02_analysis/style_dna.json
+# Or run unified hardware-routed / Cloud Proxy orchestrator:
+python run_pipeline.py --mode auto --non_interactive
 ```
 Outputs `02_analysis/raw_scene_index.json` and `02_analysis/raw_transcript_words.json`:
-- Probes true camera resolution, `aspect_ratio`, and authoritative **`fps`** (`recommended_sequence_fps`, e.g., `60fps`) per clip.
+- Probes true camera resolution, `aspect_ratio`, `color_transfer`, and authoritative **`fps`** (`recommended_sequence_fps`, e.g., `60fps`) concurrently across `max(1, cpu_count - 2)` workers.
+- Routes decode & PyTorch compute dynamically via [`hardware_config.py`](file:///c:/Users/shres/Desktop/New%20folder%20(4)/hardware_config.py) (`cuda` / `mps` / `dml` / `qsv` / `d3d11va` / CPU fallback).
 - Computes active-picture virtual scopes (`virtual_scopes.analyze_video_file_scopes`) and `environment` tags (`outdoor_green_landscape`, `outdoor_scenic`, `indoor_or_enclosed`, `green_fraction`) to catch dark/interior visual mismatches.
-- Runs **PyTorch DeepLabV3 (`deeplabv3_mobilenet_v3_large`)** COCO class-15 person scanning to record `has_person`, `max_person_coverage_pct`, and `best_person_window_sec` across both `a_roll` and `b_roll`.
-- Runs FFmpeg `silencedetect` (`> 0.35s`) on audio-bearing footage.
+- **Context-Aware Batched DeepLabV3:** Checks `style_dna.json` first and skips DeepLabV3 unless cutouts, `mask_transitions`, or `is_depth_sandwich` are required; when active, stacks sample frames (`[N, 3, H, W]`) into a single tensor batch per clip across both `a_roll` and `b_roll`.
+- **Single-Pass VAD + Silence Gate:** Runs one FFmpeg `-vn` pass computing `silencedetect` (`> 0.35s`) plus `webrtcvad`/energy speech likelihood so music, wind noise, and silent clips bypass `faster-whisper` automatically (override with `--force_transcribe` or skip with `--no_transcribe`).
 
 ## Step 2 — Optimize Subclips & Synthesize Timeline Plan (`select_optimal_subclips.py`)
 ```powershell

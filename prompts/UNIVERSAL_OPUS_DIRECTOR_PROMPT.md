@@ -34,11 +34,13 @@ STAGE 1: MEDIA INGESTION & PERCEPTION (Delegate to Subagent: Model="flash")
 - Spawn a subagent (Model: "flash") with the prompt:
   "Run the local perception engine:
    1. python .agents/skills/reverse-engineering-style-dna/scripts/extract_style_dna.py
-   2. python .agents/skills/01-multimodal-scene-indexer/scripts/index_raw_media.py
-   3. python .agents/skills/balancing-primary-color-and-skins/scripts/virtual_scopes.py
+   2. Inspect both `02_analysis/ref_postmortem_sheet.jpg` and 4-frame `02_analysis/ref_seam_strips_sheet.jpg`. For each cut seam strip `[Cut-2f, Cut-1f, Cut+1f, Cut+2f]`, classify transition VFX (light leaks, film burns, chromatic aberration, directional wipes) and merge via `--merge_seam_vfx` into `02_analysis/style_dna.json`.
+   3. python .agents/skills/01-multimodal-scene-indexer/scripts/index_raw_media.py
+   4. python .agents/skills/balancing-primary-color-and-skins/scripts/virtual_scopes.py
    Report back to Opus ONLY a 10-line executive summary containing:
    - Reference duration, active picture resolution, aspect ratio, and FPS.
    - Detected split panels, stepped aperture/slit cues, and typography events.
+   - Layer 5 micro-effects summary (digital zoom/rotation/shake keyframes, soft dissolves/blur drops, spectrogram risers/sub-impacts, Seam-Strip VFX).
    - Total raw A-roll and B-roll clips indexed + person-presence counts.
    - Primary white-balance & exposure telemetry summary."
 

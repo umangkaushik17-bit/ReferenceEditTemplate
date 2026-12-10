@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 import subprocess
@@ -101,17 +100,17 @@ def _render_text_canvas(
 
     # Render shadow Only in local bounding box for 20x faster CPU compositing on 4K canvases
     pad = 24
-    bx0 = max(0, x - pad)
-    by0 = max(0, y - pad)
-    bx1 = min(width, x + tw + pad)
-    by1 = min(height, y + th + pad)
+    bx0 = int(max(0, x - pad))
+    by0 = int(max(0, y - pad))
+    bx1 = int(min(width, x + tw + pad))
+    by1 = int(min(height, y + th + pad))
     if bx1 > bx0 and by1 > by0:
         sub = Image.new("RGBA", (bx1 - bx0, by1 - by0), (0, 0, 0, 0))
         sdraw = ImageDraw.Draw(sub)
-        sdraw.text((x - bx0, y - by0 + 4), text, font=font, fill=(0, 0, 0, sh_alpha))
+        sdraw.text((int(x) - bx0, int(y) - by0 + 4), text, font=font, fill=(0, 0, 0, sh_alpha))
         sub = sub.filter(ImageFilter.GaussianBlur(radius=5))
         sdraw = ImageDraw.Draw(sub)
-        sdraw.text((x - bx0, y - by0), text, font=font, fill=(fill_rgb[0], fill_rgb[1], fill_rgb[2], alpha_u8))
+        sdraw.text((int(x) - bx0, int(y) - by0), text, font=font, fill=(fill_rgb[0], fill_rgb[1], fill_rgb[2], alpha_u8))
         img.paste(sub, (bx0, by0), sub)
     return img
 

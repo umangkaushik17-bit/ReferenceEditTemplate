@@ -38,7 +38,7 @@ function Test-NodeVersion {
     $ok = ($major -gt 20) -or ($major -eq 20 -and $minor -ge 19)
     $status = if ($ok) { "[OK]" } else { "[WARN]" }
     $color = if ($ok) { "Green" } else { "Yellow" }
-    Write-Host "$status Node.js v$rawVer ($($nodeCmd.Source)) — minimum required: 20.19+" -ForegroundColor $color
+    Write-Host "$status Node.js v$rawVer ($($nodeCmd.Source)) - minimum required: 20.19+" -ForegroundColor $color
     return $nodeCmd.Source
 }
 

@@ -18,35 +18,27 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+import sys
+from typing import Any, cast
 
 import cv2
 import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from hardware_config import (  # noqa: E402
+    get_ffmpeg_decode_candidates,
+    resolve_torch_device,
+)
 
 PREMIERE_TICKS_PER_SECOND = 254016000000
 
 
 def get_compute_device() -> tuple[str, Any]:
-    """Detect best available PyTorch compute device (cuda -> mps -> directml -> cpu) and optimize CPU threads."""
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return "cuda", torch.device("cuda")
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return "mps", torch.device("mps")
-        try:
-            import torch_directml  # type: ignore
-
-            if torch_directml.is_available():
-                return "directml", torch_directml.device()
-        except Exception:
-            pass
-        cpu_count = os.cpu_count() or 4
-        torch.set_num_threads(max(2, min(8, cpu_count)))
-        return "cpu", torch.device("cpu")
-    except Exception:
-        return "cpu", None
+    """Detect best available PyTorch compute device (cuda -> mps -> dml -> cpu) via hardware_config."""
+    return resolve_torch_device()
 
 
 def seconds_to_premiere_ticks(seconds: float) -> int:
@@ -88,7 +80,7 @@ def probe_video_stream_info(video_path: str) -> dict[str, Any]:
         "-show_format",
         str(video_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     info = json.loads(res.stdout or "{}")
     v_stream = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     a_stream = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
@@ -117,6 +109,8 @@ def probe_video_stream_info(video_path: str) -> dict[str, Any]:
         "is_vfr": is_vfr,
         "duration": round(dur, 3),
         "has_audio": a_stream is not None,
+        "pix_fmt": str(v_stream.get("pix_fmt") or ""),
+        "color_transfer": str(v_stream.get("color_transfer") or "bt709"),
     }
 
 
@@ -205,9 +199,9 @@ def analyze_frame_scopes(img_bgr: np.ndarray, auto_crop_active: bool = True) -> 
             sat_cap = min(0.35, float(np.percentile(sat[mid_mask], 15)))
             neutral_mask = mid_mask & (sat <= sat_cap)
     if np.count_nonzero(neutral_mask) >= 30:
-        r_mean = float(np.mean(r[neutral_mask]) * 100.0)
-        g_mean = float(np.mean(g[neutral_mask]) * 100.0)
-        b_mean = float(np.mean(b[neutral_mask]) * 100.0)
+        r_mean = float(r[neutral_mask].mean() * 100.0)
+        g_mean = float(g[neutral_mask].mean() * 100.0)
+        b_mean = float(b[neutral_mask].mean() * 100.0)
         avg_rgb = (r_mean + g_mean + b_mean) / 3.0
         # Dampen cast estimate if even the least-saturated pixels are moderately chromatic
         mean_neutral_sat = float(np.mean(sat[neutral_mask]))
@@ -229,8 +223,8 @@ def analyze_frame_scopes(img_bgr: np.ndarray, auto_crop_active: bool = True) -> 
 
     if skin_detected:
         skin_luma_ire = float(np.mean(luma_ire[skin_mask > 0]))
-        cr_shift = float(np.mean(ycrcb[:, :, 1][skin_mask > 0]) - 152.0)
-        cb_shift = float(np.mean(ycrcb[:, :, 2][skin_mask > 0]) - 108.0)
+        cr_shift = float(ycrcb[:, :, 1][skin_mask > 0].mean() - 152.0)
+        cb_shift = float(ycrcb[:, :, 2][skin_mask > 0].mean() - 108.0)
     else:
         skin_luma_ire = float(p50)
         cr_shift, cb_shift = 0.0, 0.0
@@ -377,8 +371,9 @@ def analyze_shot_semantics(frames: list[np.ndarray], auto_crop_active: bool = Tr
         f2 = extract_active_region(valid[i + 1])[0] if auto_crop_active else valid[i + 1]
         g1 = cv2.resize(cv2.cvtColor(f1, cv2.COLOR_BGR2GRAY), (160, 90))
         g2 = cv2.resize(cv2.cvtColor(f2, cv2.COLOR_BGR2GRAY), (160, 90))
-        flow = cv2.calcOpticalFlowFarneback(g1, g2, None, 0.5, 2, 13, 2, 5, 1.1, 0)
-        fx, fy = flow[..., 0], flow[..., 1]
+        flow = cv2.calcOpticalFlowFarneback(g1, g2, cast(Any, None), 0.5, 2, 13, 2, 5, 1.1, 0)
+        fx = np.asarray(flow[..., 0], dtype=np.float32)
+        fy = np.asarray(flow[..., 1], dtype=np.float32)
         dxs.append(float(np.median(fx)))
         dys.append(float(np.median(fy)))
         mags.append(float(np.median(np.sqrt(fx**2 + fy**2))))
@@ -436,71 +431,84 @@ def fast_sample_keyframes(
     target_width: int = 480,
     max_frames: int = 16,
     min_frames: int = 2,
+    meta: dict[str, Any] | None = None,
 ) -> tuple[list[float], list[np.ndarray], dict[str, Any]]:
-    """Decode container keyframes via FFmpeg pipe, falling back to uniform adaptive FPS sampling when GOP is sparse."""
-    meta = probe_video_stream_info(video_path)
-    src_w, src_h, fps, dur = meta["width"], meta["height"], meta["fps"], meta["duration"]
+    """Decode container keyframes via HW-accelerated FFmpeg pipe, falling back to uniform adaptive FPS sampling."""
+    meta = meta or probe_video_stream_info(video_path)
+    src_w, src_h, dur = meta["width"], meta["height"], meta["duration"]
+    pix_fmt = str(meta.get("pix_fmt") or "")
 
     out_w = max(64, int(target_width) // 2 * 2)
     out_h = max(64, int(round(src_h * out_w / max(1, src_w))) // 2 * 2)
-
-    cmd = [
-        "ffmpeg",
-        "-skip_frame",
-        "nokey",
-        "-i",
-        str(video_path),
-        "-vsync",
-        "0",
-        "-vf",
-        f"scale={out_w}:{out_h}:flags=fast_bilinear,showinfo",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-",
-    ]
-    res = subprocess.run(cmd, capture_output=True, check=False)
-    stderr_txt = res.stderr.decode("utf-8", errors="ignore")
-    pts_list = [float(x) for x in re.findall(r"pts_time:([0-9.]+)", stderr_txt)]
-
     frame_bytes = out_w * out_h * 3
-    n_decoded = len(res.stdout) // frame_bytes if frame_bytes > 0 else 0
 
-    # If video has sparse keyframes (< min_frames), fallback to direct low-res uniform FPS sampling
-    if n_decoded < min(min_frames, max_frames) and dur > 0.5:
-        eff_fps = max(2.0, min(6.0, max_frames / max(0.5, dur)))
-        cmd_fb = [
+    pts_list: list[float] = []
+    stdout_bytes = b""
+    n_decoded = 0
+    for hw_args in get_ffmpeg_decode_candidates(for_nokey=True, pix_fmt=pix_fmt):
+        cmd = [
             "ffmpeg",
-            "-v",
-            "error",
-            "-threads",
-            "4",
+            "-nostdin",
+            *hw_args,
+            "-skip_frame",
+            "nokey",
             "-i",
             str(video_path),
+            "-vsync",
+            "0",
             "-vf",
-            f"fps={eff_fps:.3f},scale={out_w}:{out_h}:flags=fast_bilinear",
-            "-frames:v",
-            str(max_frames),
+            f"scale={out_w}:{out_h}:flags=fast_bilinear,showinfo",
             "-f",
             "rawvideo",
             "-pix_fmt",
             "bgr24",
             "-",
         ]
-        res_fb = subprocess.run(cmd_fb, capture_output=True, check=False)
-        n_fb = len(res_fb.stdout) // frame_bytes if frame_bytes > 0 else 0
-        if n_fb > n_decoded:
-            raw_fb = np.frombuffer(res_fb.stdout[: n_fb * frame_bytes], dtype=np.uint8).reshape((n_fb, out_h, out_w, 3))
-            dt = 1.0 / max(0.1, eff_fps)
-            times_fb = [round(min(dur, i * dt), 3) for i in range(n_fb)]
-            frames_fb = [raw_fb[i].copy() for i in range(n_fb)]
-            return times_fb, frames_fb, meta
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        n_decoded = len(res.stdout) // frame_bytes if frame_bytes > 0 else 0
+        if n_decoded > 0 or res.returncode == 0:
+            stderr_txt = res.stderr.decode("utf-8", errors="ignore")
+            pts_list = [float(x) for x in re.findall(r"pts_time:([0-9.]+)", stderr_txt)]
+            stdout_bytes = res.stdout
+            break
+
+    # If video has sparse keyframes (< min_frames), fallback to direct low-res uniform FPS sampling
+    if n_decoded < min(min_frames, max_frames) and dur > 0.5:
+        eff_fps = max(2.0, min(6.0, max_frames / max(0.5, dur)))
+        for hw_args in get_ffmpeg_decode_candidates(for_nokey=False, pix_fmt=pix_fmt):
+            cmd_fb = [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                *hw_args,
+                "-threads",
+                "4",
+                "-i",
+                str(video_path),
+                "-vf",
+                f"fps={eff_fps:.3f},scale={out_w}:{out_h}:flags=fast_bilinear",
+                "-frames:v",
+                str(max_frames),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-",
+            ]
+            res_fb = subprocess.run(cmd_fb, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+            n_fb = len(res_fb.stdout) // frame_bytes if frame_bytes > 0 else 0
+            if n_fb > n_decoded:
+                raw_fb = np.frombuffer(res_fb.stdout[: n_fb * frame_bytes], dtype=np.uint8).reshape((n_fb, out_h, out_w, 3))
+                dt = 1.0 / max(0.1, eff_fps)
+                times_fb = [round(min(dur, i * dt), 3) for i in range(n_fb)]
+                frames_fb = [raw_fb[i].copy() for i in range(n_fb)]
+                return times_fb, frames_fb, meta
 
     if n_decoded == 0:
         return [], [], meta
 
-    raw_arr = np.frombuffer(res.stdout[: n_decoded * frame_bytes], dtype=np.uint8).reshape((n_decoded, out_h, out_w, 3))
+    raw_arr = np.frombuffer(stdout_bytes[: n_decoded * frame_bytes], dtype=np.uint8).reshape((n_decoded, out_h, out_w, 3))
     if len(pts_list) < n_decoded:
         pts_list = [i * (dur / max(1, n_decoded)) for i in range(n_decoded)]
     else:
@@ -617,7 +625,7 @@ def _select_representative_frame(frames: list[Path]) -> np.ndarray | None:
             continue
         if fallback is None:
             fallback = img
-        if float(np.mean(img)) >= 5.0:
+        if float(img.mean()) >= 5.0:
             return img
     return fallback
 

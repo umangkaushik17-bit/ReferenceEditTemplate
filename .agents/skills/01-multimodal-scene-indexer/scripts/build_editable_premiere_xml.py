@@ -44,6 +44,9 @@ def _make_motion_filter(
     center_x_norm: float = 0.0,
     center_y_norm: float = 0.0,
     scale_keyframes: list[tuple[int, float]] | None = None,
+    rotation_deg: float = 0.0,
+    rotation_keyframes: list[tuple[int, float]] | None = None,
+    center_keyframes: list[tuple[int, float, float]] | None = None,
 ) -> ET.Element:
     filt = ET.Element("filter")
     eff = ET.SubElement(filt, "effect")
@@ -63,13 +66,56 @@ def _make_motion_filter(
             ET.SubElement(kf, "when").text = str(int(kf_frame))
             ET.SubElement(kf, "value").text = f"{kf_val:.2f}"
 
+    if abs(rotation_deg) > 1e-3 or (rotation_keyframes and len(rotation_keyframes) >= 2):
+        p_rot = ET.SubElement(eff, "parameter")
+        ET.SubElement(p_rot, "parameterid").text = "rotation"
+        ET.SubElement(p_rot, "name").text = "Rotation"
+        ET.SubElement(p_rot, "value").text = f"{rotation_deg:.2f}"
+        if rotation_keyframes and len(rotation_keyframes) >= 2:
+            for kf_frame, kf_val in rotation_keyframes:
+                kf = ET.SubElement(p_rot, "keyframe")
+                ET.SubElement(kf, "when").text = str(int(kf_frame))
+                ET.SubElement(kf, "value").text = f"{kf_val:.2f}"
+
     p_center = ET.SubElement(eff, "parameter")
     ET.SubElement(p_center, "parameterid").text = "center"
     ET.SubElement(p_center, "name").text = "Center"
     val = ET.SubElement(p_center, "value")
     ET.SubElement(val, "horiz").text = f"{center_x_norm:.4f}"
     ET.SubElement(val, "vert").text = f"{center_y_norm:.4f}"
+    if center_keyframes and len(center_keyframes) >= 2:
+        for kf_frame, cx, cy in center_keyframes:
+            kf = ET.SubElement(p_center, "keyframe")
+            ET.SubElement(kf, "when").text = str(int(kf_frame))
+            kval = ET.SubElement(kf, "value")
+            ET.SubElement(kval, "horiz").text = f"{cx:.4f}"
+            ET.SubElement(kval, "vert").text = f"{cy:.4f}"
     return filt
+
+
+def _make_transition_item(
+    t_id: str,
+    start_f: int,
+    end_f: int,
+    effect_name: str = "Cross Dissolve",
+    effect_id: str = "Cross Dissolve",
+    fps: int = 30,
+) -> ET.Element:
+    """Emit FCP7 XML `<transitionitem>` centered on cut boundary for Premiere Dissolve/Fade."""
+    tr = ET.Element("transitionitem", id=t_id)
+    r = ET.SubElement(tr, "rate")
+    ET.SubElement(r, "timebase").text = str(fps)
+    ET.SubElement(r, "ntsc").text = "FALSE"
+    ET.SubElement(tr, "start").text = str(int(start_f))
+    ET.SubElement(tr, "end").text = str(int(max(start_f + 2, end_f)))
+    ET.SubElement(tr, "alignment").text = "center"
+    eff = ET.SubElement(tr, "effect")
+    ET.SubElement(eff, "name").text = effect_name
+    ET.SubElement(eff, "effectid").text = effect_id
+    ET.SubElement(eff, "effectcategory").text = "Dissolve"
+    ET.SubElement(eff, "effecttype").text = "transition"
+    ET.SubElement(eff, "mediatype").text = "video"
+    return tr
 
 
 def _make_opacity_filter(
@@ -247,6 +293,7 @@ def build_editable_fcp7_xml(
     v2_photo_fg_items: list[dict[str, Any]] = []
     camera_audio_items: list[dict[str, Any]] = []
     color_manifest_clips: list[dict[str, Any]] = []
+    transition_count = 0
 
     for idx, seg in enumerate(segments, start=1):
         cname = seg["assigned_clip"]
@@ -277,11 +324,35 @@ def build_editable_fcp7_xml(
         fit_mode = str(mplan.get("fit_mode") or "cover_no_stretch")
         s_start_mult = float(mplan.get("scale_start_pct", 100.0)) / 100.0
         s_end_mult = float(mplan.get("scale_end_pct", 100.0)) / 100.0
+        rot_start = float(mplan.get("rotation_start_deg", 0.0))
+        rot_end = float(mplan.get("rotation_end_deg", 0.0))
+        shake_int = mplan.get("synthetic_shake_intensity")
         fade_in_f = int(mplan.get("fade_in_frames", 0))
         fade_out_f = int(mplan.get("fade_out_frames", 0))
+        dissolve_in_f = int(mplan.get("dissolve_in_frames", 0))
+        trans_in_type = str(mplan.get("transition_in_type", "hard_cut"))
+
+        # Emit native Premiere FCP7 <transitionitem> right before incoming clip when Layer 5 detected a dissolve/dip
+        if idx >= 2 and dissolve_in_f >= 2 and sf >= dissolve_in_f // 2:
+            half_t = max(1, min(dur_f // 2, dissolve_in_f // 2))
+            eff_name = "Dip to Black Dissolve" if trans_in_type == "dip_to_black" else ("Dip to White Dissolve" if trans_in_type == "dip_to_white" else "Cross Dissolve")
+            track_v1.append(
+                _make_transition_item(
+                    t_id=f"v1_trans_{idx:02d}",
+                    start_f=sf - half_t,
+                    end_f=sf + half_t,
+                    effect_name=eff_name,
+                    effect_id=eff_name,
+                    fps=fps,
+                )
+            )
+            transition_count += 1
 
         scale_cover = max(float(W) / max(1, sw), float(H) / max(1, sh)) * 100.0
         scale_fit = min(float(W) / max(1, sw), float(H) / max(1, sh)) * 100.0
+        # Add subtle zoom headroom when rotation or synthetic camera shake is active so borders never expose black
+        if abs(rot_end - rot_start) > 0.5 or shake_int:
+            scale_cover *= 1.08
 
         ci = ET.SubElement(track_v1, "clipitem", id=f"v1_seg_{idx:02d}")
         ET.SubElement(ci, "name").text = cname
@@ -295,6 +366,17 @@ def build_editable_fcp7_xml(
         ET.SubElement(ci, "in").text = str(inf)
         ET.SubElement(ci, "out").text = str(outf)
         _add_file_ref(ci, fid, cpath, sdur_f, sw, sh, has_audio=has_audio, is_still=is_still)
+
+        kfs_rot = [(inf, round(rot_start, 2)), (outf, round(rot_end, 2))] if abs(rot_end - rot_start) > 0.25 else None
+        kfs_center = None
+        if shake_int and dur_f >= 8:
+            amp = {"low": 0.006, "medium": 0.012, "high": 0.020}.get(str(shake_int), 0.006)
+            step_k = max(2, dur_f // min(12, max(4, dur_f // 4)))
+            kfs_center = []
+            for kf_i, t_k in enumerate(range(inf, outf + 1, step_k)):
+                sign_x = 1.0 if (kf_i % 2 == 0) else -1.0
+                sign_y = 1.0 if ((kf_i // 2) % 2 == 0) else -1.0
+                kfs_center.append((t_k, round(amp * sign_x, 4), round(amp * 0.7 * sign_y, 4)))
 
         if fit_mode == "fit_blur_dual_layer":
             # V1 holds soft blurred cover background; V2 holds sharp centered photo + zoom/fade
@@ -333,7 +415,15 @@ def build_editable_fcp7_xml(
                     (inf, round(scale_cover * s_start_mult, 2)),
                     (outf, round(scale_cover * s_end_mult, 2)),
                 ]
-            ci.append(_make_motion_filter(scale_pct=round(scale_cover * s_start_mult, 2), scale_keyframes=kfs_scale))
+            ci.append(
+                _make_motion_filter(
+                    scale_pct=round(scale_cover * s_start_mult, 2),
+                    scale_keyframes=kfs_scale,
+                    rotation_deg=rot_start,
+                    rotation_keyframes=kfs_rot,
+                    center_keyframes=kfs_center,
+                )
+            )
             fade_kfs = _build_fade_keyframes(inf, outf, fade_in_f, fade_out_f)
             if fade_kfs:
                 ci.append(_make_opacity_filter(opacity_pct=100.0, keyframes=fade_kfs))
@@ -602,6 +692,7 @@ def build_editable_fcp7_xml(
         "xml_path": out_p.as_posix(),
         "color_manifest_path": color_manifest_path.as_posix(),
         "v1_segments": len(segments),
+        "v1_transitions": transition_count,
         "v2_photo_fg": len(v2_photo_fg_items),
         "v2_panels": len(panels),
         "v3_cutouts": cutout_count,
